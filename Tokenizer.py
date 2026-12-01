@@ -1,7 +1,10 @@
 import torch
 import torch.nn as nn
 from torch.nn import functional as fun 
+import os
 
+CHECKPOINT_DIR = "checkpoints"
+CHECKPOINT_PATH = os.path.join(CHECKPOINT_DIR, "gpt_checkpoint.pt")
 batch_size = 64
 block_size = 64    
 max_iters = 5000
@@ -58,6 +61,45 @@ def estimate_loss():
         out[split] = losses.mean()
     m.train()
     return out
+
+def save_checkpoint(model, optimizer, scheduler, step, chars):
+    os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+    checkpoint = {
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'scheduler_state_dict': scheduler.state_dict(),
+        'step': step,
+        'chars': chars,
+
+        "config":{
+            "batch_size": batch_size,
+            "block_size": block_size,
+            "max_iters": max_iters,
+            "eval_iters": eval_iters,
+            "learning_rate": learning_rate,
+            "device": device,
+            "n_embd": n_embd,
+            "dropout": dropout,
+            "n_head": n_head,
+            "n_layer": n_layer
+            }
+    }
+    torch.save(checkpoint, CHECKPOINT_PATH)
+    print(f"Checkpoint saved at step {step}.")
+
+def load_checkpoint(model, optimizer=None, scheduler = None):
+    checkpoint = torch.load(CHECKPOINT_PATH, map_location=device, weights_only=True)
+    model.load_state_dict(checkpoint['model_state_dict'])
+
+    if optimizer is not None:
+        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+
+    if scheduler is not None:
+        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+
+    step = checkpoint['step']
+    print(f"Checkpoint loaded from step {step}.")
+    return checkpoint ,step
 
 
 class Head(nn.Module):
@@ -164,55 +206,81 @@ class GPT1(nn.Module):
             idx = torch.cat((idx,idx_next),dim = -1)
 
         return idx
-    
-xb,yb = get_batch("train")
-model = GPT1()
-m = model.to(device)
-logits,loss = m(xb,yb)
 
-context = torch.zeros((1,1),dtype=torch.long,device = device)
+def train(): 
+    xb,yb = get_batch("train")
+    model = GPT1()
+    m = model.to(device)
+    logits,loss = m(xb,yb)
 
-optimizer = torch.optim.AdamW(
-    m.parameters(),
-    lr=learning_rate,
-    weight_decay=0.01
-)
+    context = torch.zeros((1,1),dtype=torch.long,device = device)
 
-scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-    optimizer,
-    T_max=max_iters,
-    eta_min=learning_rate * 0.1
-)
-
-for steps in range(max_iters):
-
-    if steps % eval_iters == 0:
-
-        losses = estimate_loss()
-
-        print(
-            f"Step {steps}: "
-            f"Train Loss: {losses['train']:.4f}, "
-            f"Val Loss: {losses['val']:.4f}, "
-            f"LR: {scheduler.get_last_lr()[0]:.6f}"
-        )
-
-    xb, yb = get_batch("train")
-
-    logits, loss = m(xb, yb)
-
-    optimizer.zero_grad(set_to_none=True)
-
-    loss.backward()
-
-    torch.nn.utils.clip_grad_norm_(
+    optimizer = torch.optim.AdamW(
         m.parameters(),
-        max_norm=1.0
+        lr=learning_rate,
+        weight_decay=0.01
     )
 
-    optimizer.step()
-    scheduler.step()
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max=max_iters,
+        eta_min=learning_rate * 0.1
+    )
 
-print("Final Loss:", loss.item())
-m.eval()
-print(decoder(m.generate(context,max_new_tokens=900)[0].tolist()))
+    start_step = 0
+
+    if os.path.exists(CHECKPOINT_PATH):
+        checkpoint, start_step = load_checkpoint(m, optimizer, scheduler)
+        print(f"Resuming training from step {start_step}.")
+
+    else:
+        print("No checkpoint found. Starting training from scratch.")
+
+    for steps in range(start_step, max_iters):
+
+        if steps % eval_iters == 0:
+
+            losses = estimate_loss()
+
+            print(
+                f"Step {steps}: "
+                f"Train Loss: {losses['train']:.4f}, "
+                f"Val Loss: {losses['val']:.4f}, "
+                f"LR: {scheduler.get_last_lr()[0]:.6f}"
+            )
+
+        xb, yb = get_batch("train")
+
+        logits, loss = m(xb, yb)
+
+        optimizer.zero_grad(set_to_none=True)
+
+        loss.backward()
+
+        torch.nn.utils.clip_grad_norm_(
+            m.parameters(),
+            max_norm=1.0
+        )
+
+        optimizer.step()
+        scheduler.step()
+        if (steps + 1) % 500 == 0:
+            save_checkpoint(
+                m, optimizer, scheduler,
+                steps + 1, char
+            )
+
+    # Save final checkpoint
+    save_checkpoint(
+        m, optimizer, scheduler,
+        max_iters, char
+    )
+
+
+    print("Final Loss:", loss.item())
+    m.eval()
+    print(decoder(m.generate(context,max_new_tokens=900)[0].tolist()))
+
+
+if __name__ == "__main__":
+    train()
